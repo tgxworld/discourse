@@ -1,1 +1,1 @@
-SAMPLE_LABEL = "original"
+SAMPLE_LABEL = "rehearsal"
