@@ -18,6 +18,8 @@ class PostLocalization < ActiveRecord::Base
 
   private
 
+<<<<<<< 420c2fd86882a367a92323481a84dd0f58a0db8a
+=======
   def localizer_can_embed_media
     return if post.nil?
 
@@ -34,6 +36,11 @@ class PostLocalization < ActiveRecord::Base
     errors.add(:base, I18n.t(:localization_adds_media))
   end
 
+  def trigger_saved_event
+    DiscourseEvent.trigger(:post_localization_saved, self)
+  end
+
+>>>>>>> 6580fd4406e3ff11758b2a3e5111a1e185b5a4d9
   def access_control_post_id_for_upload
     post_id
   end
