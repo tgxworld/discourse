@@ -71,10 +71,7 @@ class Post < ActiveRecord::Base
   has_many :reviewables, as: :target, dependent: :destroy
 
   validates_with PostValidator, unless: :skip_validation
-  MAX_EDIT_REASON_LENGTH = 1000
-  validates :edit_reason, length: { maximum: MAX_EDIT_REASON_LENGTH }
-
-  before_save :ensure_edit_reason_length
+  validates :edit_reason, length: { maximum: 1000 }
 
   after_commit :index_search
 
@@ -92,7 +89,6 @@ class Post < ActiveRecord::Base
   NOTICE = "notice"
 
   SHORT_POST_CHARS = 1200
-  WORD_PATTERN = /[[:word:]]+/
 
   register_custom_field_type(MISSING_UPLOADS, :json)
   register_custom_field_type(MISSING_UPLOADS_IGNORED, :boolean)
@@ -118,17 +114,8 @@ class Post < ActiveRecord::Base
         -> { joins(:topic).where("topics.archetype = ?", Archetype.private_message) }
   scope :with_topic_subtype, ->(subtype) { joins(:topic).where("topics.subtype = ?", subtype) }
   scope :visible, -> { joins(:topic).where("topics.visible = true").where(hidden: false) }
-  # Adds the rules of Guardian#can_see_post? without removing existing conditions.
-  # Admins are unchanged, including whispers. Nil means anonymous.
-  # Use with_deleted to include permitted deleted posts.
-  # Assumes an unaliased posts table; predicate overrides in plugins are not reflected.
-  scope :secured, ->(guardian = nil) { (guardian || Guardian.new).filter_visible_posts(all) }
-
-  # Post types only: does not authorize topic access or hidden/deleted state.
-  scope :with_visible_post_types,
-        ->(guardian = nil) do
-          where("posts.post_type IN (?)", Topic.visible_post_types(guardian&.user))
-        end
+  scope :secured,
+        ->(guardian) { where("posts.post_type IN (?)", Topic.visible_post_types(guardian&.user)) }
 
   scope :for_mailing_list,
         ->(user, since) do
@@ -201,37 +188,6 @@ class Post < ActiveRecord::Base
     @notices ||= Enum.new(custom: "custom", new_user: "new_user", returning_user: "returning_user")
   end
 
-  def self.recalculate_like_counts!(post_ids)
-    DB.exec(
-      <<~SQL,
-        UPDATE posts
-        SET like_count = (
-          SELECT COUNT(*)
-          FROM post_actions
-          WHERE post_actions.post_id = posts.id
-            AND post_actions.post_action_type_id = :like
-            AND post_actions.deleted_at IS NULL
-        ),
-        like_score = (
-          SELECT COALESCE(SUM(CASE WHEN users.moderator OR users.admin THEN :staff_like_weight ELSE 1 END), 0)
-          FROM post_actions
-          INNER JOIN users ON users.id = post_actions.user_id
-          WHERE post_actions.post_id = posts.id
-            AND post_actions.post_action_type_id = :like
-            AND post_actions.deleted_at IS NULL
-        )
-        WHERE posts.id IN (:post_ids)
-      SQL
-      post_ids:,
-      like: PostActionType::LIKE_POST_ACTION_ID,
-      staff_like_weight: SiteSetting.staff_like_weight,
-    )
-  end
-
-  def self.count_words(raw)
-    raw.scan(WORD_PATTERN).size
-  end
-
   def self.find_by_detail(key, value)
     includes(:post_details).find_by(post_details: { key: key, value: value })
   end
@@ -278,10 +234,7 @@ class Post < ActiveRecord::Base
       last_editor_id: last_editor_id,
       type: type,
       version: version,
-    }
-
-    message[:username] = user&.username if type == :created
-    message.merge!(opts)
+    }.merge(opts)
 
     publish_message!("/topic/#{topic_id}", message)
     Topic.publish_stats_to_clients!(topic.id, type) unless skip_topic_stats
@@ -370,7 +323,11 @@ class Post < ActiveRecord::Base
     !add_nofollow?
   end
 
-  def markdown_options(opts = {})
+  def cook(raw, opts = {})
+    # For some posts, for example those imported via RSS, we support raw HTML. In that
+    # case we can skip the rendering pipeline.
+    return raw if cook_method == Post.cook_methods[:raw_html]
+
     options = opts.dup
     options[:cook_method] = cook_method
 
@@ -386,15 +343,6 @@ class Post < ActiveRecord::Base
     ].compact
     options[:omit_nofollow] = true if omit_nofollow?
     options[:post_id] = id
-    options
-  end
-
-  def cook(raw, opts = {})
-    # For some posts, for example those imported via RSS, we support raw HTML. In that
-    # case we can skip the rendering pipeline.
-    return raw if cook_method == Post.cook_methods[:raw_html]
-
-    options = markdown_options(opts)
 
     if should_secure_uploads?
       each_upload_url do |url|
@@ -712,7 +660,7 @@ class Post < ActiveRecord::Base
       topic_including_deleted.read_restricted_category?
   end
 
-  def hide!(post_action_type_id, reason = nil, custom_message: nil, message_options: {})
+  def hide!(post_action_type_id, reason = nil, custom_message: nil)
     return if hidden?
 
     reason ||=
@@ -754,29 +702,31 @@ class Post < ActiveRecord::Base
       # We need to do this because TopicStatusUpdater also does the decrement
       # and we don't want to double count for the OP.
       UserStatCountUpdater.decrement!(self) if should_update_user_stat
-
-      DiscourseEvent.trigger(:post_hidden, self)
     end
 
     # inform user
     if user.present?
-      message_type = (custom_message || (hiding_again ? :post_hidden_again : :post_hidden)).to_s
-      appeal_options =
-        message_type == "queued_by_staff" ? {} : Dsa::AppealInstructions.message_options
-
       options = {
-        **appeal_options,
         url: url,
         edit_delay: SiteSetting.cooldown_minutes_after_hiding_posts,
-        **message_options,
+        flag_reason:
+          I18n.t(
+            "flag_reasons.#{post_action_type_view.types[post_action_type_id]}",
+            locale: SiteSetting.default_locale,
+            base_path: Discourse.base_path,
+            default: PostActionType.names[post_action_type_id],
+          ),
       }
 
-      ModerationNotice.enqueue(
-        delay: 5.seconds,
-        user: user,
-        message_type: message_type,
+      message = custom_message
+      message = hiding_again ? :post_hidden_again : :post_hidden if message.nil?
+
+      Jobs.enqueue_in(
+        5.seconds,
+        :send_system_message,
+        user_id: user.id,
+        message_type: message.to_s,
         message_options: options,
-        post_action_type_id:,
       )
     end
 
@@ -1328,13 +1278,6 @@ class Post < ActiveRecord::Base
     SiteSetting.newuser_max_embedded_media if writer.trust_level == TrustLevel[0]
   end
 
-  def ensure_edit_reason_length
-    return if edit_reason.blank? || edit_reason.length <= MAX_EDIT_REASON_LENGTH
-
-    errors.add(:edit_reason, :too_long, count: MAX_EDIT_REASON_LENGTH)
-    throw :abort
-  end
-
   def access_control_post_id_for_upload
     id
   end
@@ -1358,7 +1301,7 @@ class Post < ActiveRecord::Base
   def add_to_quoted_post_numbers(num)
     return if num.blank?
     self.quoted_post_numbers ||= []
-    quoted_post_numbers << num
+    self.quoted_post_numbers << num
   end
 
   def create_reply_relationship_with(post)
@@ -1436,7 +1379,7 @@ end
 #  idx_posts_deleted_posts                                (topic_id,post_number) WHERE (deleted_at IS NOT NULL)
 #  idx_posts_search_covering                              (id) WHERE ((deleted_at IS NULL) AND (NOT hidden))
 #  idx_posts_user_id_deleted_at                           (user_id) WHERE (deleted_at IS NULL)
-#  index_for_rebake_old                                   (id DESC) WHERE (((baked_version IS NULL) OR (baked_version < 2)) AND (deleted_at IS NULL))
+#  index_for_rebake_old                                   (id) WHERE (((baked_version IS NULL) OR (baked_version < 2)) AND (deleted_at IS NULL))
 #  index_posts_on_deleted_by_id                           (deleted_by_id) WHERE (deleted_by_id IS NOT NULL)
 #  index_posts_on_id_and_baked_version                    (id DESC,baked_version) WHERE (deleted_at IS NULL)
 #  index_posts_on_id_topic_id_where_not_deleted_or_empty  (id,topic_id) WHERE ((deleted_at IS NULL) AND (raw <> ''::text))
@@ -1450,8 +1393,8 @@ end
 #  index_posts_on_topic_id_and_post_number                (topic_id,post_number) UNIQUE
 #  index_posts_on_topic_id_and_reply_to_post_number       (topic_id,reply_to_post_number)
 #  index_posts_on_topic_id_and_sort_order                 (topic_id,sort_order)
-#  index_posts_on_updated_at_for_locale_detection         (updated_at DESC) WHERE ((deleted_at IS NULL) AND (user_id > 0) AND (locale IS NULL))
-#  index_posts_on_updated_at_for_localization             (updated_at DESC) WHERE ((deleted_at IS NULL) AND (user_id > 0) AND (locale IS NOT NULL))
+#  index_posts_on_updated_at_for_locale_detection         (updated_at) WHERE ((deleted_at IS NULL) AND (user_id > 0) AND (locale IS NULL))
+#  index_posts_on_updated_at_for_localization             (updated_at) WHERE ((deleted_at IS NULL) AND (user_id > 0) AND (locale IS NOT NULL))
 #  index_posts_on_user_id_and_created_at                  (user_id,created_at)
 #  index_posts_user_and_likes                             (user_id,like_count DESC,created_at DESC) WHERE (post_number > 1)
 #
