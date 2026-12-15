@@ -1,0 +1,47 @@
+name: Security Backports
+
+on:
+  pull_request:
+    branches: ["security-rehearsal-01a2775e/main", "security-rehearsal-01a2775e/release/*"]
+    types: [opened, synchronize, reopened, edited, closed]
+  push:
+    branches: ["security-rehearsal-01a2775e/release/*"]
+permissions: {}
+jobs:
+  backport:
+    name: Security backports
+    if: github.repository == 'tgxworld/discourse' && ((github.event_name == 'push' && !github.event.created && !github.event.deleted) || github.event.pull_request.head.repo.full_name == github.repository)
+    concurrency:
+      group: security-backports
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      checks: write
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Check out trusted backport scripts from main
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/security-rehearsal-01a2775e/main
+          token: ${{ github.token }}
+          filter: blob:none
+          sparse-checkout: script/security_backports
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - name: Configure the backport commit author
+        run: |
+          git config user.name "Discourse CI"
+          git config user.email "ci@ci.invalid"
+
+      - name: Synchronize backports, check readiness or squash merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PUSH_TOKEN: ${{ github.token }}
+        run: ruby script/security_backports/run.rb

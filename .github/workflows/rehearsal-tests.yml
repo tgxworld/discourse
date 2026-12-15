@@ -1,0 +1,16 @@
+name: Rehearsal tests
+on:
+  pull_request:
+    branches: ["security-rehearsal-01a2775e/release/*"]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out sample
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Validate sample
+        run: ruby -c sample.rb
