@@ -1284,22 +1284,6 @@ class Post < ActiveRecord::Base
     User.where(id: writer_ids).filter_map { |writer| embedded_media_limit(writer) }.min
   end
 
-<<<<<<< 09fe670f3be2278a15923d5e4707853eb224f3aa
-  def embedded_media_limit(writer)
-    return if writer.staff?
-    return 0 if !writer.guardian.can_embed_media?
-    return 0 if !writer.in_any_groups?(SiteSetting.skip_review_media_groups_map)
-
-    SiteSetting.newuser_max_embedded_media if writer.trust_level == TrustLevel[0]
-=======
-  def ensure_edit_reason_length
-    return if edit_reason.blank? || edit_reason.length <= MAX_EDIT_REASON_LENGTH
-
-    errors.add(:edit_reason, :too_long, count: MAX_EDIT_REASON_LENGTH)
-    throw :abort
->>>>>>> 384c8a2cc1e2d78016668b1a835d203a100f72d3
-  end
-
   def access_control_post_id_for_upload
     id
   end
