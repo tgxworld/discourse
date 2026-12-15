@@ -1,0 +1,24 @@
+name: Backport lab
+on:
+  push:
+    branches:
+      - "backport-lab-01a2775e/pr/**"
+  pull_request:
+    branches:
+      - "backport-lab-01a2775e/**"
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'tgxworld/discourse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the proposed merge
+        run: |
+          git diff --check HEAD^ HEAD
+          git diff --name-only --diff-filter=AM HEAD^ HEAD | grep '\.rb$' | xargs -r -n1 ruby -c
