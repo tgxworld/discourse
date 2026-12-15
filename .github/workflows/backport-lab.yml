@@ -1,0 +1,152 @@
+name: Backport lab
+on:
+  pull_request:
+    branches:
+      - "backport-lab-01a2775e/single/**"
+    types: [opened, synchronize, reopened, closed, edited]
+permissions:
+  contents: write
+  checks: write
+  pull-requests: write
+jobs:
+  backport:
+    if: github.repository == 'tgxworld/discourse' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      LAB: backport-lab-01a2775e/single/
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: true
+      - name: Verify changes
+        id: verify
+        if: github.event.action != 'closed'
+        run: |
+          git diff --check HEAD^ HEAD
+          git diff --name-only --diff-filter=AM -z HEAD^ HEAD -- '*.rb' | xargs -0 -r -n1 ruby -c
+      - name: Prepare release branches and open PRs
+        if: github.base_ref == 'backport-lab-01a2775e/single/base' && github.event.action != 'closed' && startsWith(github.event.pull_request.title, 'SECURITY:')
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const source = context.payload.pull_request;
+            const prefix = process.env.LAB;
+            const repo = context.repo;
+            const git = async (...args) => (await exec.getExecOutput("git", args, {silent:true})).stdout.trim();
+            const remote = "origin";
+            await git("config", "user.name", "github-actions[bot]");
+            await git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com");
+            const refs = (await git("ls-remote", "--heads", remote)).split("\n");
+            const lookup = name => refs.find(line => line.endsWith("\trefs/heads/" + name))?.split("\t")[0];
+            if (lookup(source.head.ref) !== source.head.sha) return;
+            const shallow = await git("rev-parse", "--is-shallow-repository");
+            await git("fetch", "--no-tags", ...(shallow === "true" ? ["--unshallow"] : []), remote, source.head.ref, source.base.ref);
+            for (const version of ["2026.11", "2026.10", "2026.7"]) {
+              const base = prefix + "release/" + version;
+              const head = "backport/" + version + "/" + source.number;
+              const old = lookup(head);
+              const parent = old || lookup(base);
+              if (!parent) throw Error("Missing " + base);
+              await git("fetch", "--no-tags", remote, old ? head : base);
+              const from = old ? await git("log", "-1", "--grep=^Backport source: ", "--format=%s", parent) : "";
+              const ancestor = old ? from.match(/^Backport source: ([a-f0-9]{40})$/)?.[1] : await git("merge-base", source.base.sha, source.head.sha);
+              if (!ancestor) throw Error("Unknown branch history for " + head);
+              if (ancestor !== source.head.sha) {
+                const merged = await exec.getExecOutput("git", ["merge-tree", "--write-tree", "--merge-base=" + ancestor, parent, source.head.sha], {silent:true,ignoreReturnCode:true});
+                if (merged.exitCode > 1) throw Error(merged.stderr);
+                const tree = merged.stdout.split("\n")[0];
+                const commit = await git("commit-tree", tree, "-p", parent, "-m", "Backport source: " + source.head.sha);
+                await git("push", remote, commit + ":refs/heads/" + head);
+              }
+              const args = {...repo, head:repo.owner + ":" + head, base, state:"all"};
+              const {data: existing} = await github.rest.pulls.list(args);
+              const title = source.title + " [backport " + version + "]";
+              const body = "Backport of #" + source.number + " to release/" + version + ".\n\n---\n\n" + (source.body || "") + "\n";
+              const open = existing.find(p => p.state === "open");
+              if (open && (open.title !== title || open.body?.trim() !== body.trim())) {
+                await github.rest.pulls.update({...repo, pull_number: open.number, title, body});
+              }
+              if (!existing.length) {
+                try {
+                  const {data: pr} = await github.rest.pulls.create({...repo, base, head, title, body, draft:true});
+                  core.info(pr.html_url);
+                } catch (e) {
+                  core.setFailed(e.message);
+                }
+              }
+            }
+      - name: Update the source check
+        if: always()
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo;
+            const prefix = process.env.LAB;
+            const event = context.payload.pull_request;
+            const match = event.head.ref.match(/^backport\/(2026\.11|2026\.10|2026\.7)\/(\d+)$/);
+            const number = match ? Number(match[2]) : event.number;
+            const {data: source} = await github.rest.pulls.get({...repo, pull_number: number});
+            if (source.base.ref !== prefix + "base" || source.state !== "open" || !source.title.startsWith("SECURITY:")) return;
+            const sha = source.head.sha;
+            const name = "Backport Readiness";
+            const results = [];
+            for (const version of ["2026.11", "2026.10", "2026.7"]) {
+              const head = "backport/" + version + "/" + number;
+              const {data: pulls} = await github.rest.pulls.list({...repo, head: repo.owner + ":" + head, base: prefix + "release/" + version, state: "open"});
+              const pr = pulls.find(p => p.head.repo?.full_name === source.head.repo.full_name);
+              if (!pr) {
+                results.push([false, version + " has no open backport"]);
+                continue;
+              }
+              const label = "[" + version + " · #" + pr.number + "](" + pr.html_url + ")";
+              const args = {...repo, pull_number: pr.number};
+              const commits = await github.paginate(github.rest.pulls.listCommits, args);
+              const pinned = commits.findLast(c => c.commit.message.includes("Backport source: "));
+              if (!pinned?.commit.message.includes("Backport source: " + sha)) {
+                results.push([false, label + " needs the latest source revision"]);
+                continue;
+              }
+              const files = await github.paginate(github.rest.pulls.listFiles, args);
+              const unresolved = files.filter(f => /^\+(<<<<<<< |=======\s*$|>>>>>>> )/m.test(f.patch || ""));
+              if (unresolved.length) {
+                const paths = unresolved.map(f => "`" + f.filename + "`").join(", ");
+                results.push([false, label + " needs conflict resolution in " + paths + ".\n\nRun `gh pr checkout " + pr.number + "` in the fork, resolve the markers, commit and push to the same branch."]);
+                continue;
+              }
+              const run = (cmd, args, extra={}) => exec.getExecOutput(cmd, args, {silent:true, ignoreReturnCode:true, ...extra});
+              const base = pr.base.sha;
+              const tip = pr.head.sha;
+              const shallow = await run("git", ["rev-parse", "--is-shallow-repository"]);
+              const depth = shallow.stdout.trim() === "true" ? ["--unshallow"] : [];
+              const fetch = await run("git", ["fetch", "--no-tags", ...depth, "origin", base, tip]);
+              if (fetch.exitCode) throw Error(fetch.stderr);
+              const merged = await run("git", ["merge-tree", "--write-tree", base, tip]);
+              if (merged.exitCode) {
+                results.push([false, label + " cannot merge into the current release"]);
+                continue;
+              }
+              const tree = merged.stdout.trim();
+              const diff = await run("git", ["diff", "--check", base, tree]);
+              const paths = await run("git", ["diff", "--name-only", "--diff-filter=ACMR", "-z", base, tree, "--", "*.rb"]);
+              let passed = diff.exitCode === 0 && paths.exitCode === 0;
+              for (const file of paths.stdout.split("\0").filter(Boolean)) {
+                const blob = await run("git", ["show", tree + ":" + file]);
+                const syntax = await run("ruby", ["-c", "-"], {input: Buffer.from(blob.stdout)});
+                if (blob.exitCode || syntax.exitCode) passed = false;
+              }
+              const {data: latest} = await github.rest.pulls.get(args);
+              if (latest.head.sha !== tip || latest.base.sha !== base || latest.state !== "open") passed = false;
+              results.push([passed, label + (passed ? " · verified" : " · verification failed")]);
+            }
+            const count = results.filter(([ok]) => ok).length;
+            const {data: checks} = await github.rest.checks.listForRef({...repo, ref: sha, check_name: name});
+            const existing = checks.check_runs.find(c => c.external_id === "lab-" + number);
+            const output = {title: count + " of 3 backports ready", summary: results.map(r => r[1]).join("\n\n")};
+            const payload = {...repo, name, output, status: "completed", conclusion: count === 3 ? "success" : "failure"};
+            if (existing) {
+              await github.rest.checks.update({...payload, check_run_id: existing.id});
+            } else {
+              await github.rest.checks.create({...payload, head_sha: sha, external_id: "lab-" + number});
+            }
