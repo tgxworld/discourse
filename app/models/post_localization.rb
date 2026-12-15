@@ -14,9 +14,33 @@ class PostLocalization < ActiveRecord::Base
   validates :cooked, presence: true
   validates :localizer_user_id, presence: true
   validates :locale, uniqueness: { scope: :post_id }
+  validate :localizer_can_embed_media, if: :will_save_change_to_raw?
 
   private
 
+<<<<<<< 420c2fd86882a367a92323481a84dd0f58a0db8a
+=======
+  def localizer_can_embed_media
+    return if post.nil?
+
+    localizer = User.find_by(id: localizer_user_id)
+    limit = localizer ? post.embedded_media_limit(localizer) : 0
+    return if limit.nil?
+
+    media = PostAnalyzer.new(raw, post.topic_id).embedded_media_keys
+    return if media.size <= limit
+
+    post_media = PostAnalyzer.new(post.raw, post.topic_id).embedded_media_keys.tally
+    return if media.tally.all? { |key, count| count <= post_media.fetch(key, 0) }
+
+    errors.add(:base, I18n.t(:localization_adds_media))
+  end
+
+  def trigger_saved_event
+    DiscourseEvent.trigger(:post_localization_saved, self)
+  end
+
+>>>>>>> 6580fd4406e3ff11758b2a3e5111a1e185b5a4d9
   def access_control_post_id_for_upload
     post_id
   end
