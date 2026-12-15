@@ -1,0 +1,87 @@
+name: Backport lab
+on:
+  pull_request:
+    branches:
+      - "backport-lab-01a2775e/**"
+    types: [opened, synchronize, reopened, closed]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'tgxworld/discourse' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the entire proposed merge
+        run: |
+          git diff --check HEAD^ HEAD
+          git diff --name-only --diff-filter=AM -z HEAD^ HEAD -- '*.rb' | xargs -0 -r -n1 ruby -c
+  reconcile:
+    needs: verify
+    if: always() && github.repository == 'tgxworld/discourse' && github.event.pull_request.head.repo.full_name == github.repository
+    concurrency: readiness-01a2775e
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      checks: write
+      pull-requests: read
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const repo = context.repo;
+            const prefix = "backport-lab-01a2775e/ci/";
+            const event = context.payload.pull_request;
+            const match = event.head.ref.match(/^backport\/(2026\.11|2026\.10|2026\.7)\/(\d+)$/);
+            const number = match ? Number(match[2]) : event.number;
+            const {data: source} = await github.rest.pulls.get({...repo, pull_number: number});
+            if (source.base.ref !== prefix + "base" || source.state !== "open") return;
+            const sha = source.head.sha;
+            const name = "Backport Readiness";
+            const results = [];
+            for (const version of ["2026.11", "2026.10", "2026.7"]) {
+              const head = "backport/" + version + "/" + number;
+              const {data: pulls} = await github.rest.pulls.list({...repo, head: repo.owner + ":" + head, base: prefix + "release/" + version, state: "open"});
+              const pr = pulls.find(p => p.head.repo?.full_name === source.head.repo.full_name);
+              if (!pr) {
+                results.push([false, version + " has no open backport"]);
+                continue;
+              }
+              const label = "[" + version + " · #" + pr.number + "](" + pr.html_url + ")";
+              const args = {...repo, pull_number: pr.number};
+              const commits = await github.paginate(github.rest.pulls.listCommits, args);
+              const pinned = commits.findLast(c => c.commit.message.includes("Backport source: "));
+              if (!pinned?.commit.message.includes("Backport source: " + sha)) {
+                results.push([false, label + " needs the latest source revision"]);
+                continue;
+              }
+              const files = await github.paginate(github.rest.pulls.listFiles, args);
+              const unresolved = files.filter(f => /^\+(<<<<<<< |=======\s*$|>>>>>>> )/m.test(f.patch || ""));
+              if (unresolved.length) {
+                const paths = unresolved.map(f => "`" + f.filename + "`").join(", ");
+                results.push([false, label + " needs conflict resolution in " + paths + ".\n\nRun `gh pr checkout " + pr.number + "` in the fork, resolve the markers, commit and push to the same branch."]);
+                continue;
+              }
+              const {data} = await github.rest.actions.listWorkflowRunsForRepo({...repo, head_sha: pr.head.sha, event: "pull_request"});
+              const run = data.workflow_runs.find(r => r.name === "Backport lab" && r.head_branch === head && r.pull_requests.some(p => p.number === pr.number && p.base.sha === pr.base.sha));
+              const jobs = run ? (await github.rest.actions.listJobsForWorkflowRun({...repo, run_id: run.id})).data.jobs : [];
+              const job = jobs.find(j => j.name === "verify");
+              const passed = job?.conclusion === "success";
+              results.push([passed, label + " · " + (job?.conclusion || "waiting for verification")]);
+            }
+            const count = results.filter(([ok]) => ok).length;
+            const {data: checks} = await github.rest.checks.listForRef({...repo, ref: sha, check_name: name});
+            const existing = checks.check_runs.find(c => c.external_id === "lab-" + number);
+            const output = {title: count + " of 3 backports ready", summary: results.map(r => r[1]).join("\n\n")};
+            const payload = {...repo, name, output, status: "completed", conclusion: count === 3 ? "success" : "failure"};
+            if (existing) {
+              await github.rest.checks.update({...payload, check_run_id: existing.id});
+            } else {
+              await github.rest.checks.create({...payload, head_sha: sha, external_id: "lab-" + number});
+            }
