@@ -92,7 +92,6 @@ class Post < ActiveRecord::Base
   NOTICE = "notice"
 
   SHORT_POST_CHARS = 1200
-  WORD_PATTERN = /[[:word:]]+/
 
   register_custom_field_type(MISSING_UPLOADS, :json)
   register_custom_field_type(MISSING_UPLOADS_IGNORED, :boolean)
@@ -118,17 +117,8 @@ class Post < ActiveRecord::Base
         -> { joins(:topic).where("topics.archetype = ?", Archetype.private_message) }
   scope :with_topic_subtype, ->(subtype) { joins(:topic).where("topics.subtype = ?", subtype) }
   scope :visible, -> { joins(:topic).where("topics.visible = true").where(hidden: false) }
-  # Adds the rules of Guardian#can_see_post? without removing existing conditions.
-  # Admins are unchanged, including whispers. Nil means anonymous.
-  # Use with_deleted to include permitted deleted posts.
-  # Assumes an unaliased posts table; predicate overrides in plugins are not reflected.
-  scope :secured, ->(guardian = nil) { (guardian || Guardian.new).filter_visible_posts(all) }
-
-  # Post types only: does not authorize topic access or hidden/deleted state.
-  scope :with_visible_post_types,
-        ->(guardian = nil) do
-          where("posts.post_type IN (?)", Topic.visible_post_types(guardian&.user))
-        end
+  scope :secured,
+        ->(guardian) { where("posts.post_type IN (?)", Topic.visible_post_types(guardian&.user)) }
 
   scope :for_mailing_list,
         ->(user, since) do
@@ -226,10 +216,6 @@ class Post < ActiveRecord::Base
       like: PostActionType::LIKE_POST_ACTION_ID,
       staff_like_weight: SiteSetting.staff_like_weight,
     )
-  end
-
-  def self.count_words(raw)
-    raw.scan(WORD_PATTERN).size
   end
 
   def self.find_by_detail(key, value)
@@ -712,7 +698,7 @@ class Post < ActiveRecord::Base
       topic_including_deleted.read_restricted_category?
   end
 
-  def hide!(post_action_type_id, reason = nil, custom_message: nil, message_options: {})
+  def hide!(post_action_type_id, reason = nil, custom_message: nil)
     return if hidden?
 
     reason ||=
@@ -754,29 +740,32 @@ class Post < ActiveRecord::Base
       # We need to do this because TopicStatusUpdater also does the decrement
       # and we don't want to double count for the OP.
       UserStatCountUpdater.decrement!(self) if should_update_user_stat
-
-      DiscourseEvent.trigger(:post_hidden, self)
     end
 
     # inform user
     if user.present?
-      message_type = (custom_message || (hiding_again ? :post_hidden_again : :post_hidden)).to_s
-      appeal_options =
-        message_type == "queued_by_staff" ? {} : Dsa::AppealInstructions.message_options
-
       options = {
-        **appeal_options,
+        **Dsa::AppealInstructions.message_options,
         url: url,
         edit_delay: SiteSetting.cooldown_minutes_after_hiding_posts,
-        **message_options,
+        flag_reason:
+          I18n.t(
+            "flag_reasons.#{post_action_type_view.types[post_action_type_id]}",
+            locale: SiteSetting.default_locale,
+            base_path: Discourse.base_path,
+            default: PostActionType.names[post_action_type_id],
+          ),
       }
 
-      ModerationNotice.enqueue(
-        delay: 5.seconds,
-        user: user,
-        message_type: message_type,
+      message = custom_message
+      message = hiding_again ? :post_hidden_again : :post_hidden if message.nil?
+
+      Jobs.enqueue_in(
+        5.seconds,
+        :send_system_message,
+        user_id: user.id,
+        message_type: message.to_s,
         message_options: options,
-        post_action_type_id:,
       )
     end
 
